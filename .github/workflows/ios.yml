@@ -55,13 +55,22 @@ jobs:
       - name: Check localizations
         run: python3 tools/check_localizations.py
 
-      - name: Select newest Xcode
-        # Use the newest stable Xcode on the image.
+      - name: Select Xcode 27.3 (27C47)
         run: |
-          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)
-          echo "Using $XCODE"
+          XCODE=/Applications/Xcode_27.3.0.app
+          test -d "$XCODE/Contents/Developer"
           sudo xcode-select -s "$XCODE/Contents/Developer"
-          xcodebuild -version
+          VERSION=$(xcodebuild -version)
+          printf '%s\n' "$VERSION"
+          grep -qx 'Xcode 27.3' <<< "$VERSION"
+          grep -qx 'Build version 27C47' <<< "$VERSION"
+
+      - name: Check that the build cannot auto-fix source files
+        run: |
+          if command -v swiftlint >/dev/null; then
+            echo "::error::SwiftLint is on PATH and Dime's build phase can rewrite tracked files."
+            exit 1
+          fi
 
       - name: Cache Swift packages
         uses: actions/cache@v4
@@ -108,7 +117,7 @@ jobs:
             xcrun simctl list devices | grep "$OTHER"
             echo "SIM_OTHER_UDID=$OTHER" >> "$GITHUB_ENV"
           fi
-          # An iPad, for pull requests that ask for screenshots of the large-screen layouts too.
+          # An iPad for iPad-only UI tests and optional screenshots.
           IPAD=$(xcrun simctl list devices available --json | python3 -c '
           import json, re, sys
           data = json.load(sys.stdin)["devices"]
@@ -140,7 +149,7 @@ jobs:
             -resultBundlePath TestResults.xcresult \
             CODE_SIGNING_ALLOWED=NO \
             > xcodebuild.log 2>&1 || status=$?
-          # Print a readable summary; the full log is uploaded if the job fails.
+          # Print a readable summary. The full log is archived with the test bundle.
           grep -E "error:|Test Suite|Test Case.*(passed|failed)|\*\* (BUILD|TEST)|UITEST " xcodebuild.log || true
           if [ "$status" -ne 0 ]; then tail -80 xcodebuild.log; fi
           exit "$status"
@@ -175,6 +184,26 @@ jobs:
           status=${status:-1}
           if [ "$status" -ne 0 ]; then tail -80 xcodebuild-iphone.log; fi
           exit "$status"
+
+      - name: Run iPad-only UI tests
+        timeout-minutes: 25
+        run: |
+          : "${SIM_IPAD_UDID:?No iPad simulator available}"
+          xcrun simctl shutdown "$SIM_UDID" || true
+          if [[ -n "${SIM_OTHER_UDID:-}" ]]; then
+            xcrun simctl shutdown "$SIM_OTHER_UDID" || true
+          fi
+          xcrun simctl bootstatus "$SIM_IPAD_UDID" -b
+          set -o pipefail
+          xcodebuild test-without-building \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -destination "id=$SIM_IPAD_UDID" \
+            -derivedDataPath "$DERIVED_DATA" \
+            -clonedSourcePackagesDirPath .spm \
+            -only-testing:dimeUITests/IPadSheetUITests \
+            -resultBundlePath UITestResults-iPad.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee xcodebuild-ipad.log
 
       - name: Take the pull request's screenshots
         # Only the screenshots the pull request asks for, in a ```ci-screenshots block in its description
@@ -295,8 +324,12 @@ jobs:
           done
           echo "Saved to ci-screenshots/$folder at $(git -C "$work" rev-parse HEAD)"
 
+      - name: Verify that tracked source and test files stayed intact
+        if: ${{ !cancelled() }}
+        run: git diff --exit-code HEAD --
+
       - name: Upload logs and test results
-        if: failure()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: test-results
@@ -305,4 +338,6 @@ jobs:
             TestResults.xcresult
             xcodebuild-iphone.log
             UITestResults-iPhone.xcresult
+            xcodebuild-ipad.log
+            UITestResults-iPad.xcresult
           if-no-files-found: ignore
